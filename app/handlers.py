@@ -1,3 +1,140 @@
+import json
+import os
+import time
+import aiosqlite
+from app.config import settings
+
+
+async def init_db():
+    folder = os.path.dirname(settings.sqlite_path) or "."
+    os.makedirs(folder, exist_ok=True)
+    json_folder = os.path.dirname(settings.json_db_path) or "."
+    os.makedirs(json_folder, exist_ok=True)
+    async with aiosqlite.connect(settings.sqlite_path) as db:
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS accounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                phone TEXT UNIQUE NOT NULL,
+                session_enc TEXT NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS sudoers (
+                user_id INTEGER PRIMARY KEY,
+                added_by INTEGER,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await db.commit()
+
+
+async def list_accounts():
+    async with aiosqlite.connect(settings.sqlite_path) as db:
+        cur = await db.execute("SELECT id, phone, created_at FROM accounts ORDER BY id")
+        return await cur.fetchall()
+
+
+async def count_accounts():
+    async with aiosqlite.connect(settings.sqlite_path) as db:
+        cur = await db.execute("SELECT COUNT(*) FROM accounts")
+        return (await cur.fetchone())[0]
+
+
+async def save_account(phone: str, encrypted_session: str):
+    async with aiosqlite.connect(settings.sqlite_path) as db:
+        await db.execute(
+            "INSERT OR REPLACE INTO accounts(phone, session_enc) VALUES(?, ?)",
+            (phone, encrypted_session),
+        )
+        await db.commit()
+
+
+async def get_account(account_id: int):
+    async with aiosqlite.connect(settings.sqlite_path) as db:
+        cur = await db.execute(
+            "SELECT id, phone, session_enc FROM accounts WHERE id=?", (account_id,)
+        )
+        return await cur.fetchone()
+
+
+async def delete_account(account_id: int):
+    async with aiosqlite.connect(settings.sqlite_path) as db:
+        await db.execute("DELETE FROM accounts WHERE id=?", (account_id,))
+        await db.commit()
+
+
+async def add_sudo_user(user_id: int, added_by: int):
+    async with aiosqlite.connect(settings.sqlite_path) as db:
+        await db.execute(
+            "INSERT OR REPLACE INTO sudoers(user_id, added_by) VALUES(?, ?)",
+            (user_id, added_by),
+        )
+        await db.commit()
+
+
+async def remove_sudo_user(user_id: int):
+    async with aiosqlite.connect(settings.sqlite_path) as db:
+        await db.execute("DELETE FROM sudoers WHERE user_id=?", (user_id,))
+        await db.commit()
+
+
+async def list_sudo_users():
+    async with aiosqlite.connect(settings.sqlite_path) as db:
+        cur = await db.execute("SELECT user_id, added_by, created_at FROM sudoers ORDER BY user_id")
+        return await cur.fetchall()
+
+
+def load_json_sessions() -> list[str]:
+    if not os.path.exists(settings.json_db_path):
+        return []
+    try:
+        with open(settings.json_db_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        sessions = []
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, str) and len(item.strip()) > 20:
+                    sessions.append(item.strip())
+                elif isinstance(item, dict) and isinstance(item.get("session"), str) and len(item["session"].strip()) > 20:
+                    sessions.append(item["session"].strip())
+        return list(dict.fromkeys(sessions))
+    except Exception:
+        return []
+
+
+def save_json_sessions(sessions: list[str], phone: str | None = None):
+    folder = os.path.dirname(settings.json_db_path) or "."
+    os.makedirs(folder, exist_ok=True)
+    unique = list(dict.fromkeys(s.strip() for s in sessions if len(s.strip()) > 20))
+    with open(settings.json_db_path, "w", encoding="utf-8") as f:
+        json.dump(
+            [
+                {
+                    "session": s,
+                    "phone": phone if phone else None,
+                    "added_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                }
+                for s in unique
+            ],
+            f,
+            indent=2,
+            ensure_ascii=False,
+        )
+```[cite: 27]
+
+---
+
+### 2. `app/handlers.py` (ဖိုင်တစ်ခုလုံး အစားထိုးရေးရန်)
+`is_owner` နှင့် `is_sudo` ခွဲထားပြီး `/addsudo`၊ `/delsudo`၊ `/sudolist` command များနှင့် Sudo permission check များ ထည့်သွင်းထားပါတယ်[cite: 23]။
+
+```python
 import asyncio
 import re
 import time
@@ -15,6 +152,7 @@ router = Router()
 _login_state: dict[int, str] = {}
 _flow_state: dict[int, dict] = {}
 _active_job: dict | None = None
+_db_sudo_ids: set[int] = set()
 _acc_summary: dict = {
     "total": 0,
     "working_sessions": [],
@@ -44,8 +182,18 @@ COMMANDS_HELP_HTML = (
     "• <code>/cancel</code> — လက်ရှိ လုပ်ဆောင်နေသော Login/Input flow ကို ပယ်ဖျက်ရန်\n\n"
     "<b>2️⃣ Report Engine Commands &amp; Console:</b>\n"
     "• <code>/report</code> — Report Engine Control Panel ဖွင့်ရန်\n"
-    "• <code>/stopreport</code> — လက်ရှိ Run နေသော Report Engine ကို ရပ်တန့်ရန်"
+    "• <code>/stopreport</code> — လက်ရှိ Run နေသော Report Engine ကို ရပ်တန့်ရန်\n\n"
+    "<b>3️⃣ Admin / Sudo Commands (Owner):</b>\n"
+    "• <code>/addsudo USER_ID</code> — Sudo user ထည့်ရန် (message ကို reply လုပ်ပြီးလည်း သုံးနိုင်သည်)\n"
+    "• <code>/delsudo USER_ID</code> — Sudo user ဖျက်ရန်\n"
+    "• <code>/sudolist</code> — Admin / Sudo စာရင်းကြည့်ရန်"
 )
+
+
+async def refresh_sudo_cache():
+    global _db_sudo_ids
+    rows = await database.list_sudo_users()
+    _db_sudo_ids = {int(r[0]) for r in rows}
 
 
 def is_owner(user_id: int | None) -> bool:
@@ -55,6 +203,12 @@ def is_owner(user_id: int | None) -> bool:
     if not allowed:
         return True
     return user_id in allowed
+
+
+def is_sudo(user_id: int | None) -> bool:
+    if not user_id:
+        return False
+    return is_owner(user_id) or (user_id in _db_sudo_ids)
 
 
 def clean_ansi(text: str) -> str:
@@ -223,10 +377,69 @@ async def run_report_job(bot: Bot, chat_id: int, cfg: dict):
         _active_job = None
 
 
+@router.message(Command("addsudo"))
+async def addsudo_cmd(message: Message):
+    uid = message.from_user.id if message.from_user else None
+    if not is_owner(uid):
+        return await message.answer("Owner / Env Admin သာ Sudo ထည့်နိုင်ပါတယ်။")
+
+    target_id: int | None = None
+    if message.reply_to_message and message.reply_to_message.from_user:
+        target_id = message.reply_to_message.from_user.id
+    else:
+        parts = (message.text or "").split(maxsplit=1)
+        if len(parts) == 2 and parts[1].strip().lstrip("-").isdigit():
+            target_id = int(parts[1].strip())
+
+    if not target_id:
+        return await message.answer(
+            "အသုံးပြုပုံ: <code>/addsudo USER_ID</code> (သို့မဟုတ် User message ကို reply လုပ်ပြီး <code>/addsudo</code> ရိုက်ပါ)",
+            parse_mode="HTML",
+        )
+
+    await database.add_sudo_user(target_id, uid)
+    await refresh_sudo_cache()
+    await message.answer(f"✅ User ID <code>{target_id}</code> ကို Sudo အဖြစ် ထည့်သွင်းပြီးပါပြီ။", parse_mode="HTML")
+
+
+@router.message(Command("delsudo"))
+async def delsudo_cmd(message: Message):
+    uid = message.from_user.id if message.from_user else None
+    if not is_owner(uid):
+        return await message.answer("Owner / Env Admin သာ Sudo ဖျက်နိုင်ပါတယ်။")
+
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) != 2 or not parts[1].strip().lstrip("-").isdigit():
+        return await message.answer("အသုံးပြုပုံ: <code>/delsudo USER_ID</code>", parse_mode="HTML")
+
+    target_id = int(parts[1].strip())
+    await database.remove_sudo_user(target_id)
+    await refresh_sudo_cache()
+    await message.answer(f"🗑️ User ID <code>{target_id}</code> ကို Sudo စာရင်းမှ ဖယ်ရှားပြီးပါပြီ။", parse_mode="HTML")
+
+
+@router.message(Command("sudolist"))
+async def sudolist_cmd(message: Message):
+    uid = message.from_user.id if message.from_user else None
+    if not is_sudo(uid):
+        return
+    rows = await database.list_sudo_users()
+    env_admins = sorted(settings.allowed_admin_ids)
+    lines = ["🛡️ <b>Admin / Sudo List</b>"]
+    if env_admins:
+        lines.append("• Owner / Env Admins: " + ", ".join(f"<code>{x}</code>" for x in env_admins))
+    if rows:
+        for sid, added_by, created in rows:
+            lines.append(f"• Sudo ID: <code>{sid}</code> (by <code>{added_by}</code> | {created})")
+    else:
+        lines.append("• DB Sudoers: မရှိသေးပါ။")
+    await message.answer("\n".join(lines), parse_mode="HTML")
+
+
 @router.message(Command("start"))
 async def start(message: Message):
-    if not is_owner(message.from_user.id if message.from_user else None):
-        return await message.answer("ဒီ Bot ကို Owner/Admin သာ အသုံးပြုနိုင်ပါတယ်။")
+    if not is_sudo(message.from_user.id if message.from_user else None):
+        return await message.answer("ဒီ Bot ကို Owner / Admin / Sudo သာ အသုံးပြုနိုင်ပါတယ်။")
     _login_state.pop(message.from_user.id, None)
     _flow_state.pop(message.from_user.id, None)
     await close_pending(message.from_user.id)
@@ -243,21 +456,21 @@ async def start(message: Message):
 
 @router.message(Command("commands", "help"))
 async def show_commands(message: Message):
-    if not is_owner(message.from_user.id if message.from_user else None):
+    if not is_sudo(message.from_user.id if message.from_user else None):
         return
     await message.answer(COMMANDS_HELP_HTML, reply_markup=main_menu_kb(), parse_mode="HTML")
 
 
 @router.message(Command("report"))
 async def report_panel(message: Message):
-    if not is_owner(message.from_user.id if message.from_user else None):
+    if not is_sudo(message.from_user.id if message.from_user else None):
         return
     await message.answer("🎛️ <b>Report &amp; VC Control Console</b>", reply_markup=main_menu_kb(), parse_mode="HTML")
 
 
 @router.message(Command("stopreport"))
 async def stop_report_cmd(message: Message):
-    if not is_owner(message.from_user.id if message.from_user else None):
+    if not is_sudo(message.from_user.id if message.from_user else None):
         return
     stopped = await stop_active_job()
     await message.answer("🛑 Report engine stopped." if stopped else "ℹ️ No running report job.", reply_markup=main_menu_kb())
@@ -265,7 +478,7 @@ async def stop_report_cmd(message: Message):
 
 @router.message(Command("addaccount"))
 async def add_account(message: Message):
-    if not is_owner(message.from_user.id if message.from_user else None):
+    if not is_sudo(message.from_user.id if message.from_user else None):
         return
     if not settings.api_id or not settings.api_hash:
         return await message.answer("API_ID နဲ့ API_HASH ကို environment ထဲ ထည့်ပါ။")
@@ -277,7 +490,7 @@ async def add_account(message: Message):
 
 @router.message(Command("cancel"))
 async def cancel(message: Message):
-    if not is_owner(message.from_user.id if message.from_user else None):
+    if not is_sudo(message.from_user.id if message.from_user else None):
         return
     await close_pending(message.from_user.id)
     _login_state.pop(message.from_user.id, None)
@@ -287,7 +500,7 @@ async def cancel(message: Message):
 
 @router.message(Command("accounts"))
 async def accounts(message: Message):
-    if not is_owner(message.from_user.id if message.from_user else None):
+    if not is_sudo(message.from_user.id if message.from_user else None):
         return
     rows = await database.list_accounts()
     if not rows:
@@ -302,7 +515,7 @@ async def accounts(message: Message):
 
 @router.message(Command("remove"))
 async def remove(message: Message):
-    if not is_owner(message.from_user.id if message.from_user else None):
+    if not is_sudo(message.from_user.id if message.from_user else None):
         return
     parts = (message.text or "").split(maxsplit=1)
     if len(parts) != 2 or not parts[1].isdigit():
@@ -315,7 +528,7 @@ async def remove(message: Message):
 
 @router.message(Command("joinall"))
 async def joinall(message: Message):
-    if not is_owner(message.from_user.id if message.from_user else None):
+    if not is_sudo(message.from_user.id if message.from_user else None):
         return
     parts = (message.text or "").split(maxsplit=1)
     if len(parts) != 2:
@@ -332,7 +545,7 @@ async def joinall(message: Message):
 
 @router.message(Command("leaveall"))
 async def leaveall(message: Message):
-    if not is_owner(message.from_user.id if message.from_user else None):
+    if not is_sudo(message.from_user.id if message.from_user else None):
         return
     parts = (message.text or "").split(maxsplit=1)
     also_leave_group = len(parts) == 2 and parts[1].strip().lower() in ("group", "chat", "all")
@@ -346,7 +559,7 @@ async def leaveall(message: Message):
 
 @router.message(Command("leavevc"))
 async def leavevc(message: Message):
-    if not is_owner(message.from_user.id if message.from_user else None):
+    if not is_sudo(message.from_user.id if message.from_user else None):
         return
     parts = (message.text or "").split()
     if len(parts) < 2 or not parts[1].isdigit():
@@ -359,7 +572,7 @@ async def leavevc(message: Message):
 
 @router.message(Command("vcstatus"))
 async def vcstatus(message: Message):
-    if not is_owner(message.from_user.id if message.from_user else None):
+    if not is_sudo(message.from_user.id if message.from_user else None):
         return
     active = list_active_vc()
     if not active:
@@ -378,7 +591,7 @@ async def vcstatus(message: Message):
 async def on_callback(callback: CallbackQuery, bot: Bot):
     global _acc_summary
     uid = callback.from_user.id if callback.from_user else None
-    if not is_owner(uid):
+    if not is_sudo(uid):
         return await callback.answer("Unauthorized", show_alert=True)
 
     data = callback.data or ""
@@ -554,7 +767,7 @@ async def on_callback(callback: CallbackQuery, bot: Bot):
 async def handle_text(message: Message, bot: Bot):
     global _acc_summary
     uid = message.from_user.id if message.from_user else None
-    if not is_owner(uid):
+    if not is_sudo(uid):
         return
 
     lstate = _login_state.get(uid)
@@ -660,3 +873,76 @@ async def handle_text(message: Message, bot: Bot):
         _flow_state.pop(uid, None)
         asyncio.create_task(run_report_job(bot, message.chat.id, fstate))
         return
+```[cite: 23]
+
+---
+
+### 3. `bot.py` (ဖိုင်တစ်ခုလုံး အစားထိုးရေးရန်)
+Bot စတင်ချိန်တွင် `refresh_sudo_cache()` ခေါ်ခြင်းနှင့် `/addsudo`, `/delsudo`, `/sudolist` command များကို Command Menu ထဲ ထည့်သွင်းထားပါတယ်[cite: 22]။
+
+```python
+import asyncio
+import logging
+from aiogram import Bot, Dispatcher
+from aiogram.types import BotCommand
+from app.config import settings
+from app.handlers import router, _acc_summary, refresh_sudo_cache
+from app.database import init_db
+from app import report_engine as re_eng
+
+logging.basicConfig(
+    level=getattr(logging, settings.log_level.upper(), logging.INFO),
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+log = logging.getLogger("koap-unified")
+
+
+async def set_bot_commands(bot: Bot):
+    cmds = [
+        BotCommand(command="start", description="Main Control Panel"),
+        BotCommand(command="commands", description="Command စာရင်းအားလုံးကြည့်ရန်"),
+        BotCommand(command="addaccount", description="Phone OTP ဖြင့် Account ထည့်ရန်"),
+        BotCommand(command="accounts", description="Saved Account များကြည့်ရန်"),
+        BotCommand(command="remove", description="Account ဖျက်ရန် (/remove ID)"),
+        BotCommand(command="joinall", description="Account အားလုံး VC ဝင်ရန် (/joinall LINK)"),
+        BotCommand(command="leaveall", description="Account အားလုံး VC မှ ပြန်ဆင်းရန်"),
+        BotCommand(command="leavevc", description="Account တစ်ခုချင်း VC မှ ဆင်းရန် (/leavevc ID)"),
+        BotCommand(command="vcstatus", description="VC ထဲ ဝင်ထားသော Account များကြည့်ရန်"),
+        BotCommand(command="report", description="Report Engine Panel ဖွင့်ရန်"),
+        BotCommand(command="stopreport", description="Report Engine ရပ်တန့်ရန်"),
+        BotCommand(command="addsudo", description="Sudo user ထည့်ရန် (/addsudo USER_ID)"),
+        BotCommand(command="delsudo", description="Sudo user ဖျက်ရန် (/delsudo USER_ID)"),
+        BotCommand(command="sudolist", description="Admin / Sudo စာရင်းကြည့်ရန်"),
+        BotCommand(command="cancel", description="လက်ရှိ Flow ပယ်ဖျက်ရန်"),
+    ]
+    try:
+        await bot.set_my_commands(cmds)
+    except Exception as exc:
+        log.warning("Failed to set bot commands: %s", exc)
+
+
+async def main():
+    if not settings.bot_token:
+        raise RuntimeError("Set BOT_TOKEN in hosting environment.")
+    await init_db()
+    await refresh_sudo_cache()
+    scanned = await re_eng.run_startup_scan(remove_dead=False)
+    _acc_summary.update(scanned)
+    bot = Bot(settings.bot_token)
+    await set_bot_commands(bot)
+    dp = Dispatcher()
+    dp.include_router(router)
+    log.info("KOAP Unified Bot v2 started")
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```[cite: 22]
+
+---
+
+### အသုံးပြုပုံ အကျဉ်း
+* **Sudo ထည့်ရန် (Owner သာ):** `/addsudo 123456789` (သို့မဟုတ် ထည့်ချင်သူရဲ့ message ကို reply လုပ်ပြီး `/addsudo`)[cite: 23]။
+* **Sudo ဖျက်ရန် (Owner သာ):** `/delsudo 123456789`[cite: 23]။
+* **စာရင်းကြည့်ရန်:** `/sudolist`[cite: 23]။
