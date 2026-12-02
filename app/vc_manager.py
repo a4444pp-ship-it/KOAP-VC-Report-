@@ -10,6 +10,18 @@ from app.account_manager import load_client
 _active_vc: dict[int, dict] = {}
 
 
+async def _mute_participant(calls: PyTgCalls, chat_id: int) -> None:
+    """Mute the joined account in the voice chat so it stays silent/muted."""
+    for method_name in ("mute_stream", "mute"):
+        method = getattr(calls, method_name, None)
+        if callable(method):
+            try:
+                await method(chat_id)
+                return
+            except Exception:
+                pass
+
+
 async def _stop_single_vc(account_id: int, leave_chat: bool = False) -> tuple[str, str]:
     entry = _active_vc.pop(account_id, None)
     if not entry:
@@ -76,6 +88,7 @@ async def join_all_accounts(invite_link: str):
             calls = PyTgCalls(client)
             await calls.start()
             await calls.play(chat.id, MediaStream(settings.silence_file))
+            await _mute_participant(calls, chat.id)
 
             _active_vc[account_id] = {
                 "phone": phone,
